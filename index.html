@@ -87,6 +87,16 @@
 .sel-label{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
 .sel-label select{font:inherit;font-size:13px;color:var(--text,#1a2233);background:#fff;border:1px solid var(--border,#d5dbe5);border-radius:6px;padding:5px 8px;cursor:pointer}
 .sel-label select:focus{outline:2px solid var(--accent,#1f6fd6);outline-offset:1px}
+/* Seasonal view (draft) */
+.hscroll{overflow-x:auto}
+table.heat{border-collapse:separate;border-spacing:2px;font-size:12.5px;margin-top:8px;width:100%}
+table.heat th{color:var(--muted);font-weight:600;padding:4px 6px;text-align:left}
+table.heat th.hc,table.heat td.hc{text-align:center;min-width:38px;font-weight:600;border-radius:3px;padding:5px 2px}
+table.heat td.hn{white-space:nowrap;padding:4px 8px 4px 0}
+table.heat tr.hgrp td{font-size:11px;letter-spacing:1.5px;text-transform:uppercase;color:var(--muted);font-weight:700;padding:12px 0 2px}
+.hnote{color:var(--muted);font-size:11px}
+.sw{display:inline-block;width:12px;height:12px;border-radius:2px;margin:0 4px 0 10px;vertical-align:-2px}
+@media print{#sidebar,.noprint{display:none!important}body{display:block;background:#fff}#topbar{position:static;box-shadow:none}.panel{box-shadow:none;border:1px solid #e3eaf3;break-inside:avoid}table.heat td.hc{-webkit-print-color-adjust:exact;print-color-adjust:exact}#content{max-width:none}}
 </style>
 </head>
 <body>
@@ -99,6 +109,7 @@
   <div class="navsec">
     <div class="sec">Overview</div>
     <div class="navitem active" data-view="dash" onclick="show('dash')">▦&nbsp; Dashboard</div>
+    <div class="navitem" data-view="season" onclick="show('season')">◔&nbsp; Seasonal</div>
   </div>
   <div class="navsec">
     <div class="sec">Locations</div>
@@ -150,11 +161,107 @@ function buildNav(){
   }
 }
 function killCharts(){charts.forEach(c=>c.destroy());charts=[];}
+/* ---------- Seasonal view (draft, Dec 2026) ----------
+   Typical %RH by month and sensor, seasons and equipment check dates per plant,
+   this month vs last year, and year over year. Computed live from data.json.
+   Same rules as humidity_trends.py in the Claude project folder. */
+const SEAS_MON=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const SEAS_MARGIN=3, SEAS_DRY_DAYS=0.2, SEAS_LEAD=21;
+const SEAS_REF={CA:'CA Print Room',MX:'MX Printing Room-2',PA:'PA Durst 325 2'};
+function seasMean(a){a=a.filter(v=>v!=null&&!isNaN(v));return a.length?a.reduce((s,v)=>s+v,0)/a.length:null;}
+function seasStuck(obj,idx){ // 3+ identical values in a row = stuck or back-filled sensor
+  const ks=Object.keys(obj).sort(), bad=new Set();
+  for(let i=0;i<ks.length;){let j=i;while(j+1<ks.length&&obj[ks[j+1]][idx]===obj[ks[i]][idx])j++;if(j-i>=2)for(let k=i;k<=j;k++)bad.add(ks[k]);i=j+1;}
+  return bad;
+}
+function seasModel(){
+  const cur=DATA.generated.slice(0,7), asof=DATA.generated.slice(0,10), M={asof,cur,sensors:{},plants:{}};
+  for(const [nm,s] of Object.entries(DATA.sensors)){
+    const badM=seasStuck(s.monthly,1), badD=seasStuck(s.daily,4), first=Object.keys(s.monthly).sort()[0];
+    const by=Array.from({length:12},()=>[]);
+    for(const [ym,v] of Object.entries(s.monthly)){ if(badM.has(ym)||ym===cur||ym===first)continue; by[+ym.slice(5)-1].push(v[1]); }
+    M.sensors[nm]={loc:s.loc,out:isOutsideSensor(nm),prof:by.map(seasMean),years:by.map(a=>a.length),badM,badD,full:by.every(a=>a.length)};
+  }
+  for(const code of Object.keys(DATA.locations)){
+    const rs=Object.keys(M.sensors).filter(n=>M.sensors[n].loc===code&&!M.sensors[n].out&&M.sensors[n].full);
+    const pp=SEAS_MON.map((_,m)=>seasMean(rs.map(n=>M.sensors[n].prof[m])));
+    const day={};
+    rs.forEach(n=>{for(const [k,v] of Object.entries(DATA.sensors[n].daily)){if(M.sensors[n].badD.has(k))continue;(day[k]=day[k]||[]).push(v[4]);}});
+    const pd={};Object.keys(day).sort().forEach(k=>pd[k]=seasMean(day[k]));
+    const bym={};for(const [k,v] of Object.entries(pd))(bym[k.slice(0,7)]=bym[k.slice(0,7)]||[]).push(v);
+    const share={};
+    for(const [ym,vs] of Object.entries(bym)){ if(vs.length<14)continue; const m=+ym.slice(5)-1;
+      const b=vs.filter(x=>x<H_LO).length/vs.length, a=vs.filter(x=>x>H_HI).length/vs.length, o=share[m]||[0,0]; share[m]=[Math.max(o[0],b),Math.max(o[1],a)]; }
+    const dry=new Set(), wet=new Set();
+    SEAS_MON.forEach((_,m)=>{ if((pp[m]!=null&&pp[m]<H_LO+SEAS_MARGIN)||(share[m]&&share[m][0]>=SEAS_DRY_DAYS))dry.add(m); if(pp[m]!=null&&pp[m]>H_HI)wet.add(m); });
+    const checks=[];
+    for(const [kind,set] of [['humid',wet],['dry',dry]]) for(const [o,e] of seasRuns(set)){
+      const ms=seasRange(o,e), peak=ms.reduce((p,m)=>(kind==='dry'?pp[m]<pp[p]:pp[m]>pp[p])?m:p,ms[0]);
+      checks.push({kind,o,e,date:seasCheckDate(o,asof),peak,peakRh:pp[peak],days:Math.max(...ms.map(m=>share[m]?share[m][kind==='dry'?0:1]:0))});
+    }
+    const mtd=y=>{const m=asof.slice(5,7),d=+asof.slice(8);const v=Object.entries(pd).filter(([k])=>k.startsWith(y+'-'+m)&&+k.slice(8)<=d).map(([,v])=>v);return v.length>=Math.max(3,d>>1)?seasMean(v):null;};
+    M.plants[code]={rs,pp,checks,now:mtd(+asof.slice(0,4)),ly:mtd(+asof.slice(0,4)-1),
+      last7:seasMean(Object.entries(pd).filter(([k])=>(Date.parse(asof)-Date.parse(k))/864e5<7).map(([,v])=>v))};
+  }
+  return M;
+}
+function seasRuns(set){const r=[];if(set.size===12)return[[0,11]];for(let m=0;m<12;m++){if(set.has(m)&&!set.has((m+11)%12)){let e=m;while(set.has((e+1)%12))e=(e+1)%12;r.push([m,e]);}}return r;}
+function seasRange(a,b){const r=[a];let m=a;while(m!==b){m=(m+1)%12;r.push(m);}return r;}
+function seasCheckDate(o,asof){ // 3 weeks before the season, Tue-Fri, next one after today (dates in UTC to avoid time zone drift)
+  const today=Date.parse(asof); let y=+asof.slice(0,4), d;
+  const mk=y=>new Date(Date.UTC(y,o,1)-SEAS_LEAD*864e5);
+  d=mk(y); while(d.getTime()<=today){y++;d=mk(y);}
+  while(![2,3,4,5].includes(d.getUTCDay()))d=new Date(d.getTime()+864e5);
+  return d;
+}
+function seasColor(v,lo,hi){
+  if(v==null)return['transparent','#9aa8bb'];
+  if(v<lo-10)return['#7f2704','#fff']; if(v<lo-5)return['#d94801','#fff']; if(v<lo)return['#fd8d3c','#1b2a41'];
+  if(v<=hi){const edge=v<lo+SEAS_MARGIN||v>hi-SEAS_MARGIN;return[edge?'#d9f0d3':'#7fbf7b','#1b2a41'];}
+  if(v<=hi+5)return['#9ecae1','#1b2a41']; if(v<=hi+10)return['#6baed6','#1b2a41']; if(v<=hi+15)return['#3182bd','#fff']; return['#08519c','#fff'];
+}
+function seasCell(v,nm){const L=limitsFor(nm),[bg,fg]=seasColor(v,L.hl,L.hh);return '<td class="hc" style="background:'+bg+';color:'+fg+'">'+(v==null?'':Math.round(v))+'</td>';}
+function seasDate(d){return d.toLocaleDateString('en-US',{timeZone:'UTC',weekday:'short',month:'short',day:'numeric',year:'numeric'});}
+function renderSeason(){
+  document.getElementById('title').textContent='◔ Seasonal';
+  document.getElementById('subtitle').textContent='Typical humidity by month, seasons and equipment check dates';
+  const M=seasModel(), head='<tr><th>Sensor</th>'+SEAS_MON.map(m=>'<th class="hc">'+m+'</th>').join('')+'</tr>';
+  let heat='';
+  for(const code of Object.keys(DATA.locations)){
+    heat+='<tr class="hgrp"><td colspan="13">'+code+' — '+DATA.locations[code]+'</td></tr>';
+    for(const [nm] of locSensors(code)){const s=M.sensors[nm];
+      heat+='<tr'+(s.out?' class="tr-out"':'')+'><td class="hn">'+nm+(s.out?'<span class="wtag">warehouse 20–65%</span>':'')+(s.full?'':'<span class="hnote"> new</span>')+'</td>'+s.prof.map(v=>seasCell(v,nm)).join('')+'</tr>';}
+  }
+  const checks=[];for(const [code,p] of Object.entries(M.plants))p.checks.forEach(c=>checks.push(Object.assign({code},c)));
+  checks.sort((a,b)=>a.date-b.date);
+  const chk=checks.map(c=>'<tr><td>'+c.code+' — '+DATA.locations[c.code]+'</td><td>'+(c.kind==='dry'?'Humidifiers online (dry season)':'Dehumidifiers online (humid season)')+'</td><td>'+SEAS_MON[c.o]+'–'+SEAS_MON[c.e]+'</td><td><b>'+seasDate(c.date)+'</b></td><td>typical '+Math.round(c.peakRh)+'% in '+SEAS_MON[c.peak]+'; up to '+Math.round(c.days*100)+'% of days past the edge</td></tr>').join('');
+  const mname=SEAS_MON[+M.asof.slice(5,7)-1], dd=+M.asof.slice(8);
+  const yy=Object.entries(M.plants).map(([code,p])=>{const d=(p.now!=null&&p.ly!=null)?p.now-p.ly:null;
+    return '<div class="trend"><b>'+code+' — '+DATA.locations[code]+'</b><span class="trend-date">Print-room average, '+mname+' 1–'+dd+'</span>'
+      +'This year <b style="display:inline">'+(p.now==null?'—':p.now.toFixed(0)+'%')+'</b> · last year '+(p.ly==null?'—':p.ly.toFixed(0)+'%')
+      +(d==null?'':' <span class="'+(Math.abs(d)<2?'flat':(d>0?'up':'down'))+'">'+(d>0?'+':'')+d.toFixed(0)+'</span>')
+      +'<br>Last 7 days '+(p.last7==null?'—':p.last7.toFixed(0)+'%')+'</div>';}).join('');
+  let yoy='';
+  for(const [code,nm] of Object.entries(SEAS_REF)){const s=DATA.sensors[nm];if(!s)continue;const bad=M.sensors[nm].badM;
+    [...new Set(Object.keys(s.monthly).map(k=>k.slice(0,4)))].sort().forEach(y=>{
+      yoy+='<tr><td class="hn">'+nm+' '+y+'</td>'+SEAS_MON.map((_,m)=>{const k=y+'-'+String(m+1).padStart(2,'0');return seasCell(bad.has(k)||!s.monthly[k]?null:s.monthly[k][1],nm);}).join('')+'</tr>';});}
+  document.getElementById('content').innerHTML=
+    '<div class="datacurrency"><span>🕒 Data updated: '+DATA.generated.replace('T',' ').slice(0,16)+'</span><span><button class="rbtn noprint" onclick="window.print()">Print / save as PDF</button></span></div>'
+   +'<div class="panel"><h3>This month vs the same days last year</h3><div class="trend-grid">'+yy+'</div></div>'
+   +'<div class="panel"><h3>Seasons and equipment check dates</h3><div class="hscroll"><table class="readings"><tr><th>Location</th><th>Check</th><th>Season</th><th>Check date</th><th>Peak</th></tr>'+chk+'</table></div>'
+   +'<div class="legend-note">Based on each plant\'s print-room average (Monti / warehouse sensors and sensors with under a year of history left out). Humid season: months that typically average above '+H_HI+'%. Dry season: months that typically average below '+(H_LO+SEAS_MARGIN)+'%, or where at least 1 day in 5 averaged below '+H_LO+'%. Check date: 3 weeks before the season, Tuesday to Friday.</div></div>'
+   +'<div class="panel"><h3>Typical %RH by month — all years</h3><div class="hscroll"><table class="heat">'+head+heat+'</table></div>'
+   +'<div class="legend-note"><span class="sw" style="background:#7fbf7b"></span>in range <span class="sw" style="background:#d9f0d3"></span>within '+SEAS_MARGIN+' of an edge <span class="sw" style="background:#fd8d3c"></span>dry <span class="sw" style="background:#6baed6"></span>humid. Print-room sensors use '+H_LO+'–'+H_HI+'%; warehouse / Monti sensors use '+outsideTargets.rh[0]+'–'+outsideTargets.rh[1]+'%. A sensor\'s first month, the current month and stuck stretches (same value 3+ months running) are left out.</div></div>'
+   +'<div class="panel"><h3>Year over year — longest-running print-room sensor per plant</h3><div class="hscroll"><table class="heat">'+head.replace('Sensor','Sensor / year')+yoy+'</table></div>'
+   +'<div class="legend-note">'+M.cur+' is month to date. Blank cells: no data or a stuck stretch.</div></div>';
+}
+
 
 function show(view){
   document.querySelectorAll('.navitem,.subitem').forEach(e=>e.classList.toggle('active',e.dataset.view===view));
   killCharts();
   if(view==='dash') renderDash();
+  else if(view==='season') renderSeason();
   else renderLoc(view.slice(4));
   window.scrollTo(0,0);
 }
